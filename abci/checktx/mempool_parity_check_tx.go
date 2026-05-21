@@ -2,12 +2,13 @@ package checktx
 
 import (
 	"fmt"
+	"runtime/debug"
 
-	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
+	cmtproto "github.com/cometbft/cometbft/api/cometbft/types/v1"
 
+	errorsmod "cosmossdk.io/errors"
 	"cosmossdk.io/log"
-
-	cmtabci "github.com/cometbft/cometbft/abci/types"
+	cometabci "github.com/cometbft/cometbft/abci/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 
@@ -54,11 +55,36 @@ func NewMempoolParityCheckTx(
 // CheckTx returns a CheckTx handler that wraps a given CheckTx handler and evicts txs that are not
 // in the app-side mempool on ReCheckTx.
 func (m MempoolParityCheckTx) CheckTx() CheckTx {
-	return func(req *cmtabci.RequestCheckTx) (*cmtabci.ResponseCheckTx, error) {
+	return func(req *cometabci.CheckTxRequest) (checkRes *cometabci.CheckTxResponse, checkErr error) {
+		defer func(checkRes **cometabci.CheckTxResponse, checkErr *error) {
+			if r := recover(); r != nil {
+				m.logger.Error("panic in CheckTx (MempoolParityCheckTx)", "panic", r)
+				debug.PrintStack()
+
+				if err, ok := r.(error); ok {
+					*checkRes = sdkerrors.CheckTxResponseWithEvents(
+						err,
+						0,
+						0,
+						nil,
+						true,
+					)
+				} else {
+					*checkRes = sdkerrors.CheckTxResponseWithEvents(
+						fmt.Errorf("panic in CheckTx (MempoolParityCheckTx): %v", r),
+						0,
+						0,
+						nil,
+						true,
+					)
+				}
+			}
+		}(&checkRes, &checkErr)
+
 		// decode tx
 		tx, err := m.txDecoder(req.Tx)
 		if err != nil {
-			return sdkerrors.ResponseCheckTxWithEvents(
+			return sdkerrors.CheckTxResponseWithEvents(
 				fmt.Errorf("failed to decode tx: %w", err),
 				0,
 				0,
@@ -67,7 +93,7 @@ func (m MempoolParityCheckTx) CheckTx() CheckTx {
 			), nil
 		}
 
-		isReCheck := req.Type == cmtabci.CheckTxType_Recheck
+		isReCheck := req.Type == cometabci.CHECK_TX_TYPE_RECHECK
 		txInMempool := m.mempl.Contains(tx)
 
 		// if the mode is ReCheck and the app's mempool does not contain the given tx, we fail
@@ -78,7 +104,7 @@ func (m MempoolParityCheckTx) CheckTx() CheckTx {
 				"tx", tx,
 			)
 
-			return sdkerrors.ResponseCheckTxWithEvents(
+			return sdkerrors.CheckTxResponseWithEvents(
 				fmt.Errorf("tx from comet mempool not found in app-side mempool"),
 				0,
 				0,
@@ -103,10 +129,16 @@ func (m MempoolParityCheckTx) CheckTx() CheckTx {
 
 		// run the checkTxHandler
 		res, checkTxError := m.checkTxHandler(req)
-		// if re-check fails for a transaction, we'll need to explicitly purge the tx from
-		// the app-side mempool
-		if isInvalidCheckTxExecution(res, checkTxError) && isReCheck && txInMempool {
-			removeTx = true
+
+		// can fail for a variety of reasons, check the results of the checkTxHandler
+		// need to remove from mempool if re-check fails and tx is in mempool.
+		if isInvalidCheckTxExecution(res, checkTxError) {
+			if isReCheck && txInMempool {
+				removeTx = true
+			}
+
+			m.logger.Debug("failed base checkTx", "err", checkTxError, "res", fmt.Sprintf("%+v", res))
+			return res, checkTxError
 		}
 
 		sdkCtx := m.GetContextForTx(req)
@@ -117,7 +149,7 @@ func (m MempoolParityCheckTx) CheckTx() CheckTx {
 			}
 
 			m.logger.Debug("failed to match lane", "lane", lane, "err", err)
-			return sdkerrors.ResponseCheckTxWithEvents(
+			return sdkerrors.CheckTxResponseWithEvents(
 				err,
 				0,
 				0,
@@ -127,23 +159,32 @@ func (m MempoolParityCheckTx) CheckTx() CheckTx {
 		}
 
 		consensusParams := sdkCtx.ConsensusParams()
-		laneSize := lane.GetMaxBlockSpace().MulInt64(consensusParams.GetBlock().GetMaxBytes()).TruncateInt64()
+		blockMaxBytes := consensusParams.GetBlock().GetMaxBytes()
+
+		var laneSizeBytes int64
+		if laneBlockSpace := lane.GetMaxBlockSpace(); laneBlockSpace.IsZero() {
+			// for default lane, we use the block max bytes
+			laneSizeBytes = blockMaxBytes
+		} else {
+			// for other lanes, we use the lane's max block space
+			laneSizeBytes = laneBlockSpace.MulInt64(blockMaxBytes).TruncateInt64()
+		}
 
 		txSize := int64(len(req.Tx))
-		if txSize > laneSize {
+		if txSize > laneSizeBytes {
 			if isReCheck && txInMempool {
 				removeTx = true
 			}
 
 			m.logger.Debug(
-				"tx size exceeds max block bytes",
+				"tx size exceeds max lane size bytes",
 				"tx", tx,
 				"tx size", txSize,
-				"max bytes", laneSize,
+				"max bytes", laneSizeBytes,
 			)
 
-			return sdkerrors.ResponseCheckTxWithEvents(
-				fmt.Errorf("tx size exceeds max bytes for lane %s", lane.Name()),
+			return sdkerrors.CheckTxResponseWithEvents(
+				errorsmod.Wrapf(sdkerrors.ErrTxTooLarge, "tx size exceeds max bytes for lane %s", lane.Name()),
 				0,
 				0,
 				nil,
@@ -151,7 +192,7 @@ func (m MempoolParityCheckTx) CheckTx() CheckTx {
 			), nil
 		}
 
-		return res, checkTxError
+		return res, nil
 	}
 }
 
@@ -178,13 +219,13 @@ func (m MempoolParityCheckTx) matchLane(ctx sdk.Context, tx sdk.Tx) (block.Lane,
 	return lane, nil
 }
 
-func isInvalidCheckTxExecution(resp *cmtabci.ResponseCheckTx, checkTxErr error) bool {
+func isInvalidCheckTxExecution(resp *cometabci.CheckTxResponse, checkTxErr error) bool {
 	return resp == nil || resp.Code != 0 || checkTxErr != nil
 }
 
 // GetContextForTx is returns the latest committed state and sets the context given
 // the checkTx request.
-func (m MempoolParityCheckTx) GetContextForTx(req *cmtabci.RequestCheckTx) sdk.Context {
+func (m MempoolParityCheckTx) GetContextForTx(req *cometabci.CheckTxRequest) sdk.Context {
 	// Retrieve the commit multi-store which is used to retrieve the latest committed state.
 	ms := m.baseApp.CommitMultiStore().CacheMultiStore()
 

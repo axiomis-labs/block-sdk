@@ -16,6 +16,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sync"
 
 	"github.com/huandu/skiplist"
 
@@ -77,6 +78,7 @@ type (
 		scores          map[txMeta[C]]txMeta[C]
 		cfg             PriorityNonceMempoolConfig[C]
 		signerExtractor signer_extraction.Adapter
+		mux             sync.RWMutex
 	}
 
 	// PriorityNonceIterator defines an iterator that is used for mempool iteration
@@ -199,6 +201,9 @@ func DefaultPriorityMempool(extractor signer_extraction.DefaultAdapter) *Priorit
 // i.e. the next valid transaction for the sender. If no such transaction exists,
 // nil will be returned.
 func (mp *PriorityNonceMempool[C]) NextSenderTx(sender string) sdk.Tx {
+	mp.mux.RLock()
+	defer mp.mux.RUnlock()
+
 	senderIndex, ok := mp.senderIndices[sender]
 	if !ok {
 		return nil
@@ -218,7 +223,10 @@ func (mp *PriorityNonceMempool[C]) NextSenderTx(sender string) sdk.Tx {
 // Inserting a duplicate tx with a different priority overwrites the existing tx,
 // changing the total order of the mempool.
 func (mp *PriorityNonceMempool[C]) Insert(ctx context.Context, tx sdk.Tx) error {
-	if mp.cfg.MaxTx > 0 && mp.CountTx() >= mp.cfg.MaxTx {
+	mp.mux.Lock()
+	defer mp.mux.Unlock()
+
+	if mp.cfg.MaxTx > 0 && mp.priorityIndex.Len() >= mp.cfg.MaxTx {
 		return sdkmempool.ErrMempoolTxMaxCapacity
 	} else if mp.cfg.MaxTx < 0 {
 		return nil
@@ -288,7 +296,12 @@ func (mp *PriorityNonceMempool[C]) Insert(ctx context.Context, tx sdk.Tx) error 
 	return nil
 }
 
-func (i *PriorityNonceIterator[C]) iteratePriority() sdkmempool.Iterator {
+func (i *PriorityNonceIterator[C]) iteratePriority(skipLock bool) sdkmempool.Iterator {
+	if !skipLock {
+		i.mempool.mux.RLock()
+		defer i.mempool.mux.RUnlock()
+	}
+
 	// beginning of priority iteration
 	if i.priorityNode == nil {
 		i.priorityNode = i.mempool.priorityIndex.Front()
@@ -310,10 +323,15 @@ func (i *PriorityNonceIterator[C]) iteratePriority() sdkmempool.Iterator {
 		i.nextPriority = i.mempool.cfg.TxPriority.MinValue
 	}
 
-	return i.Next()
+	return i.next(skipLock)
 }
 
-func (i *PriorityNonceIterator[C]) Next() sdkmempool.Iterator {
+func (i *PriorityNonceIterator[C]) next(skipLock bool) sdkmempool.Iterator {
+	if !skipLock {
+		i.mempool.mux.RLock()
+		defer i.mempool.mux.RUnlock()
+	}
+
 	if i.priorityNode == nil {
 		return nil
 	}
@@ -329,7 +347,7 @@ func (i *PriorityNonceIterator[C]) Next() sdkmempool.Iterator {
 
 	// end of sender iteration
 	if cursor == nil {
-		return i.iteratePriority()
+		return i.iteratePriority(true)
 	}
 
 	key := cursor.Key().(txMeta[C])
@@ -338,19 +356,23 @@ func (i *PriorityNonceIterator[C]) Next() sdkmempool.Iterator {
 	// priority in the pool.
 	if i.priorityNode.Next() != nil {
 		if i.mempool.cfg.TxPriority.Compare(key.priority, i.nextPriority) < 0 {
-			return i.iteratePriority()
+			return i.iteratePriority(true)
 		} else if i.mempool.cfg.TxPriority.Compare(key.priority, i.nextPriority) == 0 {
 			// Weight is incorporated into the priority index key only (not sender index)
 			// so we must fetch it here from the scores map.
 			weight := i.mempool.scores[txMeta[C]{nonce: key.nonce, sender: key.sender}].weight
 			if i.mempool.cfg.TxPriority.Compare(weight, i.priorityNode.Next().Key().(txMeta[C]).weight) < 0 {
-				return i.iteratePriority()
+				return i.iteratePriority(true)
 			}
 		}
 	}
 
 	i.senderCursors[i.sender] = cursor
 	return i
+}
+
+func (i *PriorityNonceIterator[C]) Next() sdkmempool.Iterator {
+	return i.next(false)
 }
 
 func (i *PriorityNonceIterator[C]) Tx() sdk.Tx {
@@ -364,6 +386,9 @@ func (i *PriorityNonceIterator[C]) Tx() sdk.Tx {
 // The maxBytes parameter defines the maximum number of bytes of transactions to
 // return.
 func (mp *PriorityNonceMempool[C]) Select(_ context.Context, _ [][]byte) sdkmempool.Iterator {
+	mp.mux.Lock()
+	defer mp.mux.Unlock()
+
 	if mp.priorityIndex.Len() == 0 {
 		return nil
 	}
@@ -375,7 +400,7 @@ func (mp *PriorityNonceMempool[C]) Select(_ context.Context, _ [][]byte) sdkmemp
 		senderCursors: make(map[string]*skiplist.Element),
 	}
 
-	return iterator.iteratePriority()
+	return iterator.iteratePriority(true)
 }
 
 type reorderKey[C comparable] struct {
@@ -432,12 +457,18 @@ func senderWeight[C comparable](txPriority TxPriority[C], senderCursor *skiplist
 
 // CountTx returns the number of transactions in the mempool.
 func (mp *PriorityNonceMempool[C]) CountTx() int {
+	mp.mux.RLock()
+	defer mp.mux.RUnlock()
+
 	return mp.priorityIndex.Len()
 }
 
 // Remove removes a transaction from the mempool in O(log n) time, returning an
 // error if unsuccessful.
 func (mp *PriorityNonceMempool[C]) Remove(tx sdk.Tx) error {
+	mp.mux.Lock()
+	defer mp.mux.Unlock()
+
 	signers, err := mp.signerExtractor.GetSigners(tx)
 	if err != nil {
 		return err
@@ -472,6 +503,9 @@ func (mp *PriorityNonceMempool[C]) Remove(tx sdk.Tx) error {
 
 // Contains returns true if the transaction is in the mempool.
 func (mp *PriorityNonceMempool[C]) Contains(tx sdk.Tx) bool {
+	mp.mux.RLock()
+	defer mp.mux.RUnlock()
+
 	signers, err := mp.signerExtractor.GetSigners(tx)
 	if err != nil {
 		return false
@@ -490,6 +524,10 @@ func (mp *PriorityNonceMempool[C]) Contains(tx sdk.Tx) bool {
 
 func IsEmpty[C comparable](mempool sdkmempool.Mempool) error {
 	mp := mempool.(*PriorityNonceMempool[C])
+
+	mp.mux.RLock()
+	defer mp.mux.RUnlock()
+
 	if mp.priorityIndex.Len() != 0 {
 		return fmt.Errorf("priorityIndex not empty")
 	}

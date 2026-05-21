@@ -2,6 +2,7 @@ package block
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"cosmossdk.io/log"
@@ -34,6 +35,9 @@ type (
 		// according to their priority. The first lane in the registry has the
 		// highest priority and the last lane has the lowest priority.
 		registry []Lane
+
+		// txIndex tracks which signers have pending transactions in which lanes.
+		txIndex *TxIndex
 	}
 )
 
@@ -49,6 +53,7 @@ func NewLanedMempool(
 	mempool := &LanedMempool{
 		logger:   logger,
 		registry: lanes,
+		txIndex:  NewTxIndex(),
 	}
 
 	if err := mempool.ValidateBasic(); err != nil {
@@ -91,9 +96,47 @@ func (m *LanedMempool) Insert(ctx context.Context, tx sdk.Tx) (err error) {
 	}()
 
 	sdkCtx := sdk.UnwrapSDKContext(ctx)
-	for _, lane := range m.registry {
+
+laneMatching:
+	for index, lane := range m.registry {
 		if lane.Match(sdkCtx, tx) {
-			return lane.Insert(ctx, tx)
+			signersData, err := lane.SignerExtractor().GetSigners(tx)
+			if err != nil {
+				m.logger.Error("failed to extract signers upon insertion for tx", "tx", tx, "err", err)
+				return fmt.Errorf("failed to extract signers upon insertion for tx: %w", err)
+			}
+			if len(signersData) == 0 {
+				return fmt.Errorf("no signers found for tx during insertion")
+			}
+			for _, signerData := range signersData {
+				if m.txIndex.DoesExistInLowerPriorityLane(signerData.Signer.String(), index) {
+					// If the transaction exists in a lower priority lane, we let
+					// it trickle down until it reaches that lane.
+					// This is because it could cause account sequence mismatches.
+					continue laneMatching
+				}
+
+			}
+
+			err = lane.Insert(ctx, tx)
+			if err != nil {
+				if errors.Is(err, sdkmempool.ErrMempoolTxMaxCapacity) {
+					// if the lane is at capacity, we let it trickle down to the
+					// next lane.
+					continue laneMatching
+				}
+				return err
+			}
+
+			sig := signersData[0]
+			firstSignerIdentifier := sig.Signer.String()
+			firstSignerNonce := sig.Sequence
+
+			for _, signerData := range signersData {
+				m.txIndex.Insert(signerData.Signer.String(), lane.Name(), index, firstSignerIdentifier, firstSignerNonce)
+			}
+
+			return nil
 		}
 	}
 
@@ -122,7 +165,29 @@ func (m *LanedMempool) Remove(tx sdk.Tx) (err error) {
 
 	for _, lane := range m.registry {
 		if lane.Contains(tx) {
-			return lane.Remove(tx)
+			err = lane.Remove(tx)
+			if err != nil {
+				return err
+			}
+
+			signersData, err := lane.SignerExtractor().GetSigners(tx)
+			if err != nil {
+				m.logger.Error("failed to extract signers upon removal for tx", "tx", tx, "err", err)
+				return fmt.Errorf("failed to extract signers upon removal for tx: %w", err)
+			}
+			if len(signersData) == 0 {
+				return fmt.Errorf("no signers found for tx during removal")
+			}
+
+			sig := signersData[0]
+			firstSignerIdentifier := sig.Signer.String()
+			firstSignerNonce := sig.Sequence
+
+			for _, signerData := range signersData {
+				m.txIndex.Remove(signerData.Signer.String(), lane.Name(), firstSignerIdentifier, firstSignerNonce)
+			}
+
+			return nil
 		}
 	}
 
